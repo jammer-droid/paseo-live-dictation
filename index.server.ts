@@ -1,4 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { correctDictation, correctionModels } from "./server/correction";
+import { configureKeyRpc, correctionModelsRpc, correctionRpc } from "./shared/correction";
+import { configureGatewayKey, gatewayKeyRegistered, readGatewayKey } from "./server/gateway-key";
 import { downloadOnnxModel, onnxEp, onnxModelReady, onnxRuntimeReady, setUpOnnx } from "./server/onnx";
 import { SpeechServer } from "./server/endpoint";
 import { cacheDir, setUpPython } from "./server/setup";
@@ -65,13 +68,36 @@ export default function contribute(server: PluginServerContext) {
   }
 
   let speechError: string | null = null;
+  let configuringKey = false;
+  server.handle(configureKeyRpc, async () => {
+    if (process.platform !== "darwin") return { result: "keyMacOnly" as const };
+    if (configuringKey) return { result: "keyBusy" as const };
+    configuringKey = true;
+    try {
+      return { result: await configureGatewayKey() };
+    } finally {
+      configuringKey = false;
+    }
+  });
+  server.handle(correctionModelsRpc, async () => correctionModels(await readGatewayKey()));
+  server.handle(correctionRpc, async (input, context) => {
+    const state = await settings.read();
+    if (state.status !== "ready" || !state.values.correctOnEnter) throw new Error("Correction disabled.");
+    return correctDictation(input, context, {
+      key: await readGatewayKey(),
+      model: state.values.correctionModel,
+      effort: state.values.correctionEffort,
+    });
+  });
   server.handle(fieldsRpc, async () => {
     const state = await settings.read();
     return state.status === "ready"
       ? { marked: state.values.markedFields === "on", plugins: state.values.fieldPlugins }
       : { marked: true, plugins: [] };
   });
-  server.handle(statusRpc, async () => ({ ...(await readStatus()), speechServerError: speechError }));
+  server.handle(statusRpc, async () => ({
+    ...(await readStatus()), speechServerError: speechError, gatewayKeyRegistered: await gatewayKeyRegistered(),
+  }));
   async function readStatus() {
     const { engine, kind, device } = await current();
     if (kind === "builtin" && !onnxRuntimeReady()) {

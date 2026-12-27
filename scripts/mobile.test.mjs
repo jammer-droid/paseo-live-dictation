@@ -90,7 +90,7 @@ test("loopback OpenAI mobile audio formats, errors and cleanup", async () => {
   }
 });
 
-test("settings render the host URL and privacy notice on iOS and Android without the computer mic test", () => {
+function settingsScreen(ctx, gatewayKeyRegistered = false) {
   const ts = require("typescript");
   const src = readFileSync(new URL("../client/settings-screen.tsx",import.meta.url),"utf8");
   const {outputText} = ts.transpileModule(src,{compilerOptions:{
@@ -98,19 +98,41 @@ test("settings render the host URL and privacy notice on iOS and Android without
   }});
   const runtime = new PluginTranslationRuntime({getLocale:()=>"ko-KR",subscribe:()=>()=>{}});
   const t = (key,opts)=>runtime.t(messages,key,opts);
-  const values={model:"2b",python:"python",speechServer:"on",speechServerLog:"on",speechServerPort:9888};
+  ctx.after(() => runtime.dispose());
+  const values={model:"2b",python:"python",speechServer:"on",speechServerLog:"on",speechServerPort:9888,
+    correctionModel:"provider/a",correctionEffort:"none"};
+  const saves = [];
+  const catalog = { data: { models: [
+    {id:"provider/a",name:"A",efforts:["none","high"]},
+    {id:"provider/b",name:"B",efforts:["low","high","max"]},
+  ]}, refetch:ctx.mock.fn() };
+  const resetQueries = ctx.mock.fn();
   const mocks = {
     react:{useRef:current=>({current}),useState:value=>[value,()=>{}],useSyncExternalStore:()=>({phase:"idle"})},
     "react-native":{Text:"Text"},
-    "@getpaseo/plugin/client":{useSettings:()=>({status:"ready",values}),useRpc:()=>()=>{}},
+    "@getpaseo/plugin/client":{
+      useSettings:()=>({status:"ready",values,save:next=>saves.push(next)}),
+      useRpc:()=>async()=>({result:"keyStored"}),
+    },
     "@getpaseo/plugin/client/ui":new Proxy({},{get:(_,k)=>k}),
-    "@tanstack/react-query":{useQuery:()=>({data:{ok:true,models:{"2b":true}}})},
+    "@tanstack/react-query":{
+      useQueryClient:()=>({resetQueries}),
+      useQuery:({queryKey,enabled})=>{
+        if(queryKey[0]==="dictation-status")return {data:{ok:true,models:{"2b":true},gatewayKeyRegistered},refetch:()=>{}};
+        return Object.assign(catalog,{enabled,queryKey});
+      },
+    },
     "./live-panel":{}, "./fields":{}, "../shared/plugins":require("../shared/plugins.ts"),
     "./i18n":{...require("../client/i18n.ts"),useMessages:()=>({t})},
   };
   const exports={};
   new Function("require","exports",outputText)(name=>mocks[name]??require(name),exports);
   const render = exports.createSettingsScreen({});
+  return {render,t,values,saves,catalog,resetQueries};
+}
+
+test("settings render the host URL and privacy notice on iOS and Android without the computer mic test", ctx => {
+  const {render,t,catalog} = settingsScreen(ctx, true);
   for(const platform of ["ios","android","web"]) {
     const tree=render({theme:{colors:{}},layout:{platform}});
     const content=JSON.stringify(tree);
@@ -118,7 +140,52 @@ test("settings render the host URL and privacy notice on iOS and Android without
     assert.ok(content.includes(t("recordingNotice")));
     assert.equal(content.includes(t("tryIt")),platform==="web");
     assert.equal(content.split(t("endpoint")).length,2);
+    assert.equal(catalog.enabled,platform==="web");
+    assert.equal(content.includes(t("correctionModel")),platform==="web");
     if(platform!=="web")assert.equal(tree.props.children[0].props.title,t("phone"));
   }
-  runtime.dispose();
+});
+
+function gatewayRows(render) {
+  const tree = render({theme:{colors:{}},layout:{platform:"web"}});
+  const section = tree.props.children.find(child => child?.props?.title === "Vercel AI Gateway");
+  return section.props.children.props.children.filter(Boolean).map(row => row.props);
+}
+
+test("Token Pass selection saves one compatible pair and retains supported effort", async ctx => {
+  const {render,t,catalog,values,saves,resetQueries} = settingsScreen(ctx,true);
+  const rows = gatewayRows(render);
+  const model = rows.find(row => row.label === t("correctionModel"));
+  const effort = rows.find(row => row.label === t("correctionEffort"));
+  assert.deepEqual(model.options,[{value:"provider/a",label:"A"},{value:"provider/b",label:"B"}]);
+  assert.deepEqual(effort.options.map(option => option.value),["none","high"]);
+  model.onValueChange("provider/b");
+  effort.onValueChange("high");
+  assert.deepEqual(saves,[
+    {...values,correctionModel:"provider/b",correctionEffort:"low"},
+    {...values,correctionEffort:"high"},
+  ]);
+  values.correctionEffort = "high";
+  gatewayRows(render).find(row => row.label === t("correctionModel")).onValueChange("provider/b");
+  assert.deepEqual(saves[2],{...values,correctionModel:"provider/b"});
+  await rows.find(row => row.label === "Token Pass API Key").onPress();
+  assert.deepEqual(resetQueries.mock.calls[0].arguments,[{queryKey:catalog.queryKey}]);
+});
+
+test("Token Pass requires a key, allows replacing an unavailable model and retries catalog errors", ctx => {
+  const noKey = settingsScreen(ctx);
+  assert.ok(!gatewayRows(noKey.render).some(row => row.options));
+  assert.equal(noKey.catalog.enabled,false);
+  const {render,t,catalog,values,saves} = settingsScreen(ctx,true);
+  values.correctionModel = "retired";
+  const rows = gatewayRows(render);
+  const model = rows.find(row => row.label === t("correctionModel"));
+  assert.match(model.error,/retired/);
+  assert.ok(!rows.some(row => row.label === t("correctionEffort")));
+  assert.equal(saves.length,0);
+  model.onValueChange("provider/a");
+  assert.equal(saves[0].correctionModel,"provider/a");
+  catalog.isError = true;
+  gatewayRows(render).find(row => row.actionLabel === t("retry")).onPress();
+  assert.equal(catalog.refetch.mock.callCount(),1);
 });

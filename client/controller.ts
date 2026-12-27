@@ -90,6 +90,8 @@ export class DictationController {
   private written = new Set<string>();
   private queued: string[] = [];
   private sink: TextSink | null = null;
+  // Per session: a pending focus can resolve even after this dictation has finished.
+  private output = { detached: false, first: "", observed: "" };
   private listeners = new Set<() => void>();
   private warmed = false;
 
@@ -125,10 +127,39 @@ export class DictationController {
    * message was sent or cleared: stop listening and drop what has not been inserted.
    */
   observePrompt(owner: object, prompt: string) {
-    if (this.owner !== owner || this.state.phase === "idle" || this.sink?.gone) return;
+    if (this.owner !== owner || this.output.detached || this.state.phase === "idle" || this.sink?.gone) return;
+    this.output.observed = prompt;
     if (prompt.trim()) this.sawPrompt = true;
     else if (this.sawPrompt) return this.cancel();
     this.follow(prompt);
+  }
+
+  /** Freeze the outgoing draft at Enter. Remaining speech changes only `expected`. */
+  detach(owner: object, prompt: string, start: number, end: number) {
+    if (this.owner !== owner || this.output.detached) return;
+    this.output.detached = true;
+    // Keep using the anchor and revision logic, without touching the live editor.
+    this.sink = { prompt: prompt.slice(0, start), insertText() {}, setPrompt() {} };
+    if (this.anchor !== null) {
+      // A setPrompt may still be rendering. Only follow edits not already reported.
+      if (prompt !== this.output.observed) this.follow(prompt);
+      return;
+    }
+
+    // The first insert may be visible before observePrompt runs, or still waiting for focus.
+    // Replace it (or the selection) with all committed words, including queued revisions.
+    const { first } = this.output;
+    if (first && this.expected !== null && prompt !== this.expected) {
+      const change = changedRange(this.expected, prompt);
+      const at = prompt.lastIndexOf(first, change.start);
+      if (at >= 0 && at + first.length >= change.start) {
+        start = at;
+        end = at + first.length;
+      }
+    }
+    this.queued = [];
+    this.expected = prompt.slice(0, start) + this.state.committed + prompt.slice(end);
+    this.anchor = start + this.state.committed.length;
   }
 
   /** Keeps the anchor on the dictated text when the prompt changes. */
@@ -189,7 +220,10 @@ export class DictationController {
       this.expected = sink.prompt;
       if (sink.focus) {
         // Focus first so the text lands in this composer even if the user clicked elsewhere.
-        void sink.focus().catch(() => undefined).then(() => sink.insertText(text));
+        const output = this.output;
+        void sink.focus().catch(() => undefined).then(() => {
+          if (!output.detached) sink.insertText(text);
+        });
         return;
       }
       sink.insertText(text);
@@ -211,12 +245,13 @@ export class DictationController {
   }
 
   /** Resolves when the microphone is live; rejects with the reason it could not start. */
-  start(sink: TextSink, owner: object): Promise<void> {
+  start(sink: TextSink, owner: object, onFinish?: (ok: boolean, finalPrompt?: string) => void): Promise<void> {
     if (this.state.phase !== "idle") return Promise.reject(new Error("Dictation is already running."));
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     this.id = id;
     this.owner = owner;
-    this.sawPrompt = Boolean(sink.prompt.trim());
+    this.output = { detached: false, first: "", observed: sink.prompt };
+    this.sawPrompt = Boolean(this.output.observed.trim());
     this.sink = sink;
     this.anchor = null;
     this.expected = null;
@@ -228,7 +263,7 @@ export class DictationController {
     // A question card closes when it is answered: stop, rather than write into nothing.
     const watch = sink.gone
       ? setInterval(() => {
-          if (this.id !== id) return;
+          if (this.id !== id || this.output.detached) return;
           if (sink.gone?.()) void this.stop();
           else if (sink.sent?.()) this.cancel();
         }, 300)
@@ -252,12 +287,17 @@ export class DictationController {
         this.owner = null;
         // Words still waiting for the anchor go in at the cursor rather than being lost.
         if (this.queued.length && this.sink) this.sink.insertText(this.queued.join(""));
+        // The editor may still expose the previous draft when the stream closes.
+        const finalPrompt = this.anchor !== null ? this.expected : this.expected === "" ? this.state.committed : null;
         this.queued = [];
         this.sink = null;
         this.expected = null;
+        this.output.first = this.output.observed = "";
+        const hasText = !!this.state.committed.trim();
         this.update({ ...IDLE, lastLoadSeconds: this.state.lastLoadSeconds, error: error?.message ?? this.state.error });
         // A cancel the user chose is not an error, even before the microphone opened.
         const chose = this.userCancelled;
+        onFinish?.(!chose && !error && !this.state.error && hasText, finalPrompt ?? undefined);
         this.userCancelled = false;
         done(error ?? (chose ? undefined : new Error("Dictation stopped before the microphone opened.")));
       };
@@ -286,9 +326,10 @@ export class DictationController {
               let text = event.text;
               // Keep a space between earlier prompt text and the first dictated word.
               if (first) {
-                const before = sink.prompt;
+                const before = this.sink?.prompt ?? "";
                 if (before && !/\s$/.test(before) && !/^\s/.test(text)) text = " " + text;
                 if (!before) text = text.replace(/^\s+/, "");
+                this.output.first = text;
                 first = false;
               }
               this.place(text);

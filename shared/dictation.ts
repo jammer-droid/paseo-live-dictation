@@ -1,5 +1,6 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { defaultCorrectionModel, effortId, modelId } from "./correction";
 
 export const MODELS = ["nano", "2b"] as const;
 export type Model = (typeof MODELS)[number];
@@ -61,6 +62,9 @@ export const dictationSettings = defineSettings({
     fieldPlugins: z.array(z.string().max(80)).max(100).catch([]).default([]),
     // Fields that their own plugin marked for dictation.
     markedFields: z.enum(SPEECH_SERVER).catch("on").default("on"),
+    correctOnEnter: z.boolean().default(false),
+    correctionModel: modelId.default(defaultCorrectionModel),
+    correctionEffort: effortId.default("none"),
   }),
 });
 
@@ -96,6 +100,7 @@ export const statusRpc = defineRpc({
     ramBytes: z.number().nullable().optional(),
     // Why the speech server could not start (a port in use), or null.
     speechServerError: z.string().nullable().optional(),
+    gatewayKeyRegistered: z.boolean().optional(),
   }),
 });
 

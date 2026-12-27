@@ -9,7 +9,7 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Text } from "react-native";
 import {
@@ -23,10 +23,21 @@ import {
   setupSubscription,
   statusRpc,
 } from "../shared/dictation";
+import { configureKeyRpc, correctionModelsRpc, type KeyResult } from "../shared/correction";
 import { PLUGINS } from "../shared/plugins";
 import { setAllowed } from "./fields";
 import type { DictationController } from "./controller";
 import { LivePanel } from "./live-panel";
+
+const correctionModelsKey = [correctionModelsRpc.name];
+
+function effortLabel(t: Translate, effort: string) {
+  switch (effort) {
+    case "none": case "low": case "medium": case "high": case "max":
+      return t(`effort_${effort}`);
+    default: return effort;
+  }
+}
 
 function options(t: Translate) {
   const MODEL_OPTIONS = MODELS.map(value => ({value, label: modelCopy(t,value).join(" · ")}));
@@ -122,7 +133,15 @@ export function createSettingsScreen(controller: DictationController) {
     const mobile = layout.platform !== "web";
     const settings = useSettings(dictationSettings);
     const getStatus = useRpc(statusRpc);
+    const configureKey = useRpc(configureKeyRpc);
+    const [keyState, setKeyState] = useState<"idle" | "saving" | "keyFailed" | KeyResult>("idle");
     const status = useQuery({ queryKey: ["dictation-status"], queryFn: () => getStatus({}), retry: false });
+    const queryClient = useQueryClient();
+    const getModels = useRpc(correctionModelsRpc);
+    const showModels = !mobile && status.data?.gatewayKeyRegistered === true;
+    const catalog = useQuery({
+      queryKey: correctionModelsKey, queryFn: () => getModels({}), enabled: showModels, retry: false,
+    });
     const pythonInput = useRef<{ getText(): string } | null>(null);
     const portInput = useRef<{ getText(): string } | null>(null);
     const [portError, setPortError] = useState<string | null>(null);
@@ -145,6 +164,8 @@ export function createSettingsScreen(controller: DictationController) {
       return <Text style={{ color: theme.colors.foreground }}>{settings.status === "loading" ? t("loading") : "error" in settings ? settings.error : ""}</Text>;
     }
     const values = settings.values;
+    const models = catalog.isError ? [] : catalog.data?.models ?? [];
+    const selected = models.find(model => model.id === values.correctionModel);
     const save = (patch: Partial<typeof values>) => settings.save({ ...values, ...patch }, settings.revision);
     const fieldPlugins = values.fieldPlugins ?? [];
     const saveFields = async (patch: Partial<Pick<typeof values, "fieldPlugins" | "markedFields">>) => {
@@ -370,6 +391,55 @@ export function createSettingsScreen(controller: DictationController) {
           </SettingsCard>
         </SettingsSection>
 
+        {!mobile && <SettingsSection title="Vercel AI Gateway">
+          <SettingsCard>
+            <SettingsAction label="Token Pass API Key"
+              hint={keyState === "idle" || keyState === "saving"
+                ? t(s?.gatewayKeyRegistered ? "keyStored" : "keyPrompt") : t(keyState)}
+              actionLabel={t("keyConfigure")} disabled={keyState === "saving"}
+              onPress={async () => {
+                setKeyState("saving");
+                try {
+                  const { result } = await configureKey({});
+                  setKeyState(result);
+                  if (result === "keyStored" || result === "keyVerifyFailed") {
+                    await queryClient.resetQueries({ queryKey: correctionModelsKey });
+                  }
+                } catch {
+                  setKeyState("keyFailed");
+                }
+                await status.refetch();
+              }} />
+            {showModels && (models.length ? (
+              <SettingsSelect label={t("correctionModel")} value={values.correctionModel}
+                disabled={settings.saving || keyState === "saving"}
+                error={selected ? undefined : t("unavailable", { value: values.correctionModel })}
+                options={models.map(({ id, name }) => ({ value: id, label: name }))}
+                onValueChange={(correctionModel) => {
+                  const efforts = models.find(model => model.id === correctionModel)?.efforts;
+                  if (efforts) void save({
+                    correctionModel,
+                    correctionEffort: efforts.includes(values.correctionEffort) ? values.correctionEffort : efforts[0],
+                  });
+                }} />
+            ) : catalog.isFetching ? (
+              <SettingsRow label={t("correctionModel")} hint={t("loading")} />
+            ) : (
+              <SettingsAction label={t("correctionModel")} error={t("modelsFailed")}
+                actionLabel={t("retry")} onPress={() => void catalog.refetch()} />
+            ))}
+            {showModels && selected && (
+              <SettingsSelect label={t("correctionEffort")} value={values.correctionEffort}
+                disabled={settings.saving || keyState === "saving"}
+                error={selected.efforts.includes(values.correctionEffort) ? undefined : t("unavailable", { value: values.correctionEffort })}
+                options={selected.efforts.map(value => ({ value, label: effortLabel(t, value) }))}
+                onValueChange={(correctionEffort) => void save({ correctionEffort })} />
+            )}
+            <SettingsSwitch label={t("correctOnEnter")} hint={t("correctionPrivacy")}
+              disabled={!values.correctOnEnter && !s?.gatewayKeyRegistered}
+              value={values.correctOnEnter} onValueChange={(on) => void save({ correctOnEnter: on })} />
+          </SettingsCard>
+        </SettingsSection>}
         {!mobile ? <SettingsSection title={t("plugins")}>
           <SettingsCard>
             <SettingsRow label={t("howTo")} hint={t("pluginsHelp")} />

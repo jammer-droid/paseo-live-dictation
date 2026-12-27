@@ -23,7 +23,7 @@
   "scripts": {
     "embed-worker": "node scripts/embed-worker.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test scripts/fields.test.mjs scripts/mobile.test.mjs scripts/shared-host.test.mjs"
+    "test": "node --test scripts/*.test.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.2",

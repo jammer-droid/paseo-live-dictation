@@ -113,6 +113,7 @@ function statusText(t: Translate, state: DictationState): string {
  */
 export function LivePanel({
   state,
+  correctionLabel,
   theme,
   onStop,
   onCancel,
@@ -121,6 +122,7 @@ export function LivePanel({
 }: {
   state: DictationState;
   theme: PluginTheme;
+  correctionLabel?: string;
   onStop?: () => void;
   /** Gives up while the model is still loading. */
   onCancel?: () => void;
@@ -207,6 +209,9 @@ export function LivePanel({
       {listening ? <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.accent }} /> : null}
       <Waveform levels={state.levels} bars={state.bars} color={listening ? c.accent : c.foregroundMuted} live={listening} />
       <Text style={{ fontSize: 12, color: listening ? c.accent : c.foreground }}>{statusText(t, state)}</Text>
+      {listening && correctionLabel ? (
+        <Text style={{ fontSize: 12, color: c.foregroundMuted }} numberOfLines={1}>{correctionLabel}</Text>
+      ) : null}
       {modelText && onPickModel ? (
         <Pressable
           accessibilityRole="button"

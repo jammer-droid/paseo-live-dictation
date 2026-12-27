@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useSyncExternalStore, type ComponentType } 
 import { View } from "react-native";
 import type { DictationController, Phase } from "./controller";
 import { activeField } from "./fields";
+import type { EnterCorrection } from "./web";
 import { FIELD_OWNER, setLook, toggleField } from "./field-button";
 
 /** The action that starts and stops dictation by keyboard; index.client.tsx binds it to Mod+Alt+D. */
@@ -72,7 +73,7 @@ function recordingIcon(accent: string): ComponentType<{ size: number; color: str
   };
 }
 
-export function createDictateItem(controller: DictationController) {
+export function createDictateItem(controller: DictationController, correction?: EnterCorrection) {
   return function DictateItem({ layout, theme }: PluginComposerItemProps) {
     const { t, locale } = useMessages();
     const titles = { idle: "Live Dictation", loading: t("loadTip"), listening: t("listenTip"), finishing: t("finishTip") };
@@ -92,6 +93,7 @@ export function createDictateItem(controller: DictationController) {
 
     // Stop when the message this dictation filled is sent (the prompt empties).
     useEffect(() => {
+      if (!composer.prompt) correction?.clear(owner);
       controller.observePrompt(owner, composer.prompt);
     }, [composer.prompt, owner]);
 
@@ -101,7 +103,8 @@ export function createDictateItem(controller: DictationController) {
       if (state.phase === "idle") {
         const field = activeField();
         if (field) return toggleField(controller, field);
-        return void controller.start(composer, owner).catch(() => undefined);
+        const finish = correction?.begin(composer, owner);
+        return void controller.start(composer, owner, finish).catch(() => finish?.(false));
       }
       if (!controller.isOwner(owner) && !controller.isOwner(FIELD_OWNER)) return;
       if (state.phase === "loading" || state.phase === "finishing") controller.cancel();

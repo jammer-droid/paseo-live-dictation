@@ -186,7 +186,8 @@ export function createSettingsScreen(controller: DictationController) {
     // The built-in engine installs on the first download, so the user only presses one button.
     const needsEngine = engine === "builtin" && s?.engineReady === false;
 
-    const base = `http://127.0.0.1:${values.speechServerPort}/v1`;
+    const host = `http://127.0.0.1:${values.speechServerPort}`;
+    const base = `${host}/v1`;
     const serverToggle = (
       <SettingsSelect
         label={t("endpoint")}
@@ -202,6 +203,7 @@ export function createSettingsScreen(controller: DictationController) {
           <SettingsRow label="Paseo" hint={t("guide")} />
           {mobile ? serverToggle : null}
           <SettingsRow label={t("base")} hint={base} />
+          <SettingsRow label={t("correctedBase")} hint={`${host}/corrected/v1\n${t("phoneCorrection")}`} />
           <SettingsRow label={t("key")} hint={t("local")} />
           <SettingsRow label={t("model")} hint={values.model} />
           {values.speechServerLog === "on" ? <SettingsRow label={t("log")} hint={t("recordingNotice")} /> : null}

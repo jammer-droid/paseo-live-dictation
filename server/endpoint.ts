@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { correctionText } from "../shared/correction";
 import { LANGUAGES, MODELS } from "../shared/dictation";
 import { cacheDir } from "./setup";
 
@@ -101,6 +102,7 @@ export class SpeechServer {
   constructor(
     private readonly transcribe: Transcribe,
     private readonly builtin: () => Promise<boolean>,
+    private readonly correct?: (text: string) => Promise<string>,
   ) {}
 
   /** Listens on 127.0.0.1:`port`, or stops with null. Resolves once the change is done. */
@@ -133,7 +135,8 @@ export class SpeechServer {
       // CORS preflight, which this server never answers. So browsers are refused and API clients,
       // which always send a key, get through. The key itself is not checked: the port is local.
       if (req.headers.origin) throw new HttpError(403, "Requests from web pages are not accepted.");
-      const path = (req.url ?? "/").split("?")[0]!.replace(/\/+$/, "");
+      const pathname = (req.url ?? "/").split("?")[0]!;
+      const path = pathname.replace(/\/+$/, "");
       if (req.method === "GET" && (path === "" || path === "/health")) return send(res, 200, { ok: true });
       if (!req.headers.authorization) throw new HttpError(401, "Send an Authorization header. Any API key works.");
       if (req.method === "GET" && path.endsWith("/models")) {
@@ -167,6 +170,14 @@ export class SpeechServer {
         });
       } finally {
         try { rmSync(tmp, { force: true }); } finally { if (convert) rmSync(wav, { force: true }); }
+      }
+      // Only the exact opt-in path may send text off-host, never a legacy prefix.
+      if (pathname === "/corrected/v1/audio/transcriptions" && this.correct && correctionText.safeParse(out.text).success) {
+        try {
+          out = { ...out, text: await this.correct(out.text) };
+        } catch {
+          // Keep the successful transcript. Never expose settings, key or provider errors.
+        }
       }
       const duration = out.duration ?? 0;
       if (format === "text") return send(res, 200, out.text, "text/plain");

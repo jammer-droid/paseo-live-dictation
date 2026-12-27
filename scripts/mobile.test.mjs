@@ -35,6 +35,151 @@ test("Paseo locale changes and English fallback", () => {
   runtime.dispose();
 });
 
+async function speechEndpoint(ctx, transcribe, correct) {
+  const dir = mkdtempSync(join(tmpdir(), "live-speech-"));
+  const previous = process.env.LIVE_DICTATION_HOME;
+  process.env.LIVE_DICTATION_HOME = dir;
+  const server = new SpeechServer(transcribe, async () => false, correct);
+  ctx.after(async () => {
+    await server.close();
+    if (previous === undefined) delete process.env.LIVE_DICTATION_HOME;
+    else process.env.LIVE_DICTATION_HOME = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await server.set(0);
+  return async (path, format = "json") => {
+    const body = new FormData();
+    body.set("file", new Blob(["audio fixture"]), "recording.bin");
+    body.set("response_format", format);
+    body.set("prompt", "private hint");
+    body.set("agentId", "ignored");
+    const response = await fetch(`http://127.0.0.1:${server.server.address().port}${path}`, {
+      method: "POST", headers: { Authorization: "Bearer local" }, body,
+    });
+    assert.equal(response.status, 200);
+    return format.endsWith("json") ? response.json() : response.text();
+  };
+}
+
+const correctedPath = "/corrected/v1/audio/transcriptions";
+
+test("only the exact opt-in speech route corrects the transcript before formatting", async ctx => {
+  const log = ctx.mock.method(console, "log", () => {});
+  const { correctSpeech } = require("../server/correction.ts");
+  const calls = [];
+  const raw = { text: "파세오", language: "ko", duration: 2 };
+  const post = await speechEndpoint(ctx, async () => raw, text => correctSpeech(text,
+    async () => ({ key: "fixture", model: "provider/model", effort: "low", prompt: "Fix names", env: {} }),
+    async (url, init) => {
+      calls.push({ url, init });
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: "Paseo" } }] });
+    }));
+  for (const path of ["/v1/audio/transcriptions", "/audio/transcriptions", `/other${correctedPath}`,
+    "/corrected/audio/transcriptions", `${correctedPath}/`, `/v1/audio/transcriptions?next=${correctedPath}`]) {
+    assert.deepEqual(await post(path), { text: raw.text, language: "ko" });
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(log.mock.callCount(), 0);
+  const result = await post(correctedPath, "verbose_json");
+  assert.equal(result.text, "Paseo");
+  assert.equal(result.segments[0].text, "Paseo");
+  assert.equal(result.duration, 2);
+  assert.equal(result.language, "ko");
+  assert.equal(calls.length, 1);
+  const { url, init } = calls[0];
+  assert.equal(url, "https://ai-gateway.vercel.sh/v1/chat/completions");
+  assert.equal(init.headers.Authorization, "Bearer fixture");
+  const body = JSON.parse(init.body);
+  assert.equal(body.model, "provider/model");
+  assert.equal(body.reasoning_effort, "low");
+  assert.deepEqual(body.providerOptions.gateway.only, ["token-pass"]);
+  assert.deepEqual(body.messages, [
+    { role: "system", content: "Fix names" },
+    { role: "user", content: JSON.stringify({ context: [], text: "파세오" }) },
+  ]);
+  assert.equal(await post(correctedPath, "text"), "Paseo");
+  assert.deepEqual(await post(correctedPath), { text: "Paseo", language: "ko" });
+  assert.equal(raw.text, "파세오");
+  assert.equal(log.mock.callCount(), 3);
+  for (const call of log.mock.calls) {
+    assert.equal(call.arguments.length, 1);
+    assert.match(call.arguments[0], /^live-dictation: mobile correction model=provider\/model status=corrected elapsed=\d+ms input=3 returned=5$/);
+  }
+});
+
+test("opt-in speech returns raw text on disabled correction, key and Gateway failures", async ctx => {
+  const log = ctx.mock.method(console, "log", () => {});
+  const { correctSpeech } = require("../server/correction.ts");
+  const raw = { text: "  원문  " };
+  let options = async () => null;
+  let request = ctx.mock.fn();
+  const post = await speechEndpoint(ctx, async () => raw, text => correctSpeech(text, options, request));
+  assert.deepEqual(await post(correctedPath), raw);
+  options = async () => { throw new Error("private settings or key diagnostic"); };
+  assert.deepEqual(await post(correctedPath), raw);
+  options = async () => ({ key: "", env: {} });
+  assert.deepEqual(await post(correctedPath), raw);
+  assert.equal(request.mock.callCount(), 0);
+
+  options = async () => ({ key: "fixture", env: { LIVE_DICTATION_CORRECTION_TIMEOUT_MS: "100" } });
+  for (const response of [
+    new Response("private", { status: 401 }),
+    new Response("private", { status: 503 }),
+    Response.json({ choices: [{ finish_reason: "length", message: { content: "partial" } }] }),
+    Response.json({ choices: [{ finish_reason: "stop", message: { content: "  " } }] }),
+  ]) {
+    request = async () => response;
+    assert.deepEqual(await post(correctedPath), raw);
+  }
+  let signal;
+  request = async (_, init) => {
+    signal = init.signal;
+    return new Promise(() => {});
+  };
+  assert.deepEqual(await post(correctedPath), raw);
+  assert.ok(signal.aborted);
+  assert.equal(log.mock.callCount(), 8);
+  for (const [i, call] of log.mock.calls.entries()) {
+    const model = i < 2 ? "unknown" : "deepseek/deepseek-v4.1-flash";
+    const status = i === 0 ? "skipped" : "failed";
+    assert.deepEqual(call.arguments.map(line => line.replace(/elapsed=\d+ms/, "elapsed=Nms")), [
+      `live-dictation: mobile correction model=${model} status=${status} elapsed=Nms input=6 returned=6`,
+    ]);
+  }
+});
+
+test("mobile diagnostics use the resolved model, redact unsafe IDs and distinguish unchanged text", async ctx => {
+  const { correctSpeech } = require("../server/correction.ts");
+  const log = ctx.mock.method(console, "log", () => {});
+  const text = "private draft";
+  for (const override of [" vendor/actual ", "vendor/chat\nprivate", "https://private", "a/" + "b".repeat(160)]) {
+    const options = async () => ({
+      model: "vendor/selected", env: { LIVE_DICTATION_CORRECTION_MODEL: override },
+      key: "private key", prompt: "private prompt",
+    });
+    const request = async () => Response.json({ choices: [{ finish_reason: "stop", message: { content: text } }] });
+    assert.equal(await correctSpeech(text, options, request), text);
+  }
+  assert.equal(log.mock.callCount(), 4);
+  for (const [i, call] of log.mock.calls.entries()) {
+    assert.deepEqual(call.arguments.map(line => line.replace(/elapsed=\d+ms/, "elapsed=Nms")), [
+      `live-dictation: mobile correction model=${i ? "unknown" : "vendor/actual"} status=unchanged elapsed=Nms input=13 returned=13`,
+    ]);
+  }
+});
+
+test("empty and oversized speech skips even reading correction settings or keys", async ctx => {
+  let text;
+  const correct = ctx.mock.fn(async () => "corrected");
+  const post = await speechEndpoint(ctx, async () => ({ text }), correct);
+  for (text of ["", "  ", "x".repeat(8001)]) {
+    assert.equal(await post(correctedPath, "text"), text);
+  }
+  assert.equal(correct.mock.callCount(), 0);
+  text = "x".repeat(8000);
+  assert.equal(await post(correctedPath, "text"), "corrected");
+});
+
 test("loopback OpenAI mobile audio formats, errors and cleanup", async () => {
   const dir = mkdtempSync(join(tmpdir(), "live-audio-"));
   const previous = process.env.LIVE_DICTATION_HOME;
@@ -144,6 +289,8 @@ test("settings render the host URL and privacy notice on iOS and Android without
     const tree=render({theme:{colors:{}},layout:{platform}});
     const content=JSON.stringify(tree);
     assert.ok(content.includes("http://127.0.0.1:9888/v1"));
+    assert.ok(content.includes("http://127.0.0.1:9888/corrected/v1"));
+    assert.ok(content.includes(t("phoneCorrection")));
     assert.ok(content.includes(t("recordingNotice")));
     assert.equal(content.includes(t("tryIt")),platform==="web");
     assert.equal(content.split(t("endpoint")).length,2);

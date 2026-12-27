@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { correctDictation, correctionModels } from "./server/correction";
+import { correctDictation, correctionModels, correctSpeech } from "./server/correction";
 import { configureKeyRpc, correctionModelsRpc, correctionRpc } from "./shared/correction";
 import { tokenPassUsage } from "./server/usage";
 import { configureGatewayKey, gatewayKeyRegistered, readGatewayKey } from "./server/gateway-key";
@@ -82,15 +82,21 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(correctionModelsRpc, async () => correctionModels(await readGatewayKey()));
   server.registerUsageSource(tokenPassUsage);
-  server.handle(correctionRpc, async (input, context) => {
+  async function correctionOptions() {
     const state = await settings.read();
-    if (state.status !== "ready" || !state.values.correctOnEnter) throw new Error("Correction disabled.");
-    return correctDictation(input, context, {
+    if (state.status !== "ready") throw new Error("Correction disabled.");
+    if (!state.values.correctOnEnter) return null;
+    return {
       key: await readGatewayKey(),
       model: state.values.correctionModel,
       prompt: state.values.correctionPrompt,
       effort: state.values.correctionEffort,
-    });
+    };
+  }
+  server.handle(correctionRpc, async (input, context) => {
+    const options = await correctionOptions();
+    if (!options) throw new Error("Correction disabled.");
+    return correctDictation(input, context, options);
   });
   server.handle(fieldsRpc, async () => {
     const state = await settings.read();
@@ -170,6 +176,7 @@ export default function contribute(server: PluginServerContext) {
       }
     },
     async () => (await current()).kind === "builtin",
+    (text) => correctSpeech(text, correctionOptions),
   );
   const applySpeechServer = async () => {
     const { speechServer, speechServerPort } = await current();

@@ -33,11 +33,13 @@ export const correctionModelsRpc = defineRpc({
   }),
 });
 
+export const correctionText = z.string().max(8_000).refine((text) => text.trim().length > 0);
+
 export const correctionRpc = defineRpc({
   name: "dictation.correct",
   input: z.object({
     agentId: z.string().trim().min(1),
-    text: z.string().max(8_000).refine((text) => text.trim().length > 0),
+    text: correctionText,
   }),
   output: z.union([
     z.object({ text: z.string().trim().min(1).max(12_000) }),

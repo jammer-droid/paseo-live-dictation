@@ -81,16 +81,57 @@ async function recentContext(
   }
 }
 
+type CorrectionOptions = {
+  key: string; model?: string; effort?: string | null; prompt?: string | null; env?: NodeJS.ProcessEnv;
+};
+
+function resolvedModel({ env = process.env, model }: CorrectionOptions) {
+  return env.LIVE_DICTATION_CORRECTION_MODEL?.trim() || model || defaultCorrectionModel;
+}
+
 export async function correctDictation(
   { agentId, text }: RpcInput<typeof correctionRpc>,
   { paseo }: PluginHandlerContext,
-  { key, model: selected, effort = "none", prompt, env = process.env }: {
-    key: string; model?: string; effort?: string | null; prompt?: string | null; env?: NodeJS.ProcessEnv;
-  },
+  options: CorrectionOptions,
   request = fetch,
 ) {
+  return correctTranscript(text, options, resolvedModel(options), request, { paseo, agentId });
+}
+
+// The OpenAI speech request has no trusted conversation identity.
+export async function correctSpeech(text: string, options: () => Promise<CorrectionOptions | null>, request = fetch) {
+  const start = Date.now();
+  let model = "unknown";
+  let status = "failed";
+  let returned = text;
+  try {
+    const config = await options();
+    if (!config) {
+      status = "skipped";
+      return text;
+    }
+    const id = resolvedModel(config);
+    if (id.length <= 160 && /^[a-z0-9][a-z0-9_-]*\/[a-z0-9][a-z0-9._-]*$/i.test(id)) model = id;
+    const result = await correctTranscript(text, config, id, request);
+    if (result.text !== undefined) {
+      returned = result.text;
+      status = returned === text ? "unchanged" : "corrected";
+    }
+    return returned;
+  } finally {
+    // The speech endpoint returns the original on exceptions. Never log provider diagnostics.
+    console.log(`live-dictation: mobile correction model=${model} status=${status} elapsed=${Date.now() - start}ms input=${text.length} returned=${returned.length}`);
+  }
+}
+
+async function correctTranscript(
+  text: string,
+  { key, model: selected, effort = "none", prompt, env = process.env }: CorrectionOptions,
+  model: string,
+  request: typeof fetch,
+  conversation?: { paseo: PluginHandlerContext["paseo"]; agentId: string },
+) {
   if (!key) throw new Error("Missing Live Dictation Gateway key.");
-  const model = env.LIVE_DICTATION_CORRECTION_MODEL?.trim() || selected || defaultCorrectionModel;
   const reasoning = model === (selected ?? defaultCorrectionModel) ? effort ?? undefined : undefined;
   const limit = bounded(env.LIVE_DICTATION_CONTEXT_ENTRIES, 10, 0, 100);
   const chars = bounded(env.LIVE_DICTATION_CONTEXT_CHARS, 6_000, 0, 12_000);
@@ -99,7 +140,9 @@ export async function correctDictation(
   const { signal } = controller;
 
   async function correct() {
-    const context = await recentContext(paseo, agentId, limit, chars, signal);
+    const context = conversation
+      ? await recentContext(conversation.paseo, conversation.agentId, limit, chars, signal)
+      : [];
     signal.throwIfAborted();
     const response = await request("https://ai-gateway.vercel.sh/v1/chat/completions", {
       method: "POST",

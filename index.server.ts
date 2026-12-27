@@ -86,6 +86,7 @@ export default function contribute(server: PluginServerContext) {
     return correctDictation(input, context, {
       key: await readGatewayKey(),
       model: state.values.correctionModel,
+      prompt: state.values.correctionPrompt,
       effort: state.values.correctionEffort,
     });
   });

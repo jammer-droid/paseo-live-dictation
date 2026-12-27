@@ -1,6 +1,6 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { defaultCorrectionModel, effortId, modelId } from "./correction";
+import { defaultCorrectionModel, effortId, maxPromptLength, modelId } from "./correction";
 
 export const MODELS = ["nano", "2b"] as const;
 export type Model = (typeof MODELS)[number];
@@ -64,7 +64,9 @@ export const dictationSettings = defineSettings({
     markedFields: z.enum(SPEECH_SERVER).catch("on").default("on"),
     correctOnEnter: z.boolean().default(false),
     correctionModel: modelId.default(defaultCorrectionModel),
-    correctionEffort: effortId.default("none"),
+    correctionPrompt: z.string().trim().min(1).max(maxPromptLength).nullable().default(null),
+    // null omits the parameter; "none" explicitly disables reasoning.
+    correctionEffort: effortId.nullable().default("none"),
   }),
 });
 

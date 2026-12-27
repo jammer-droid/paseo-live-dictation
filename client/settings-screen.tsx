@@ -8,6 +8,7 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
+  TextInput,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -23,7 +24,7 @@ import {
   setupSubscription,
   statusRpc,
 } from "../shared/dictation";
-import { configureKeyRpc, correctionModelsRpc, type KeyResult } from "../shared/correction";
+import { configureKeyRpc, correctionModelsRpc, defaultCorrectionPrompt, maxPromptLength, type KeyResult } from "../shared/correction";
 import { PLUGINS } from "../shared/plugins";
 import { setAllowed } from "./fields";
 import type { DictationController } from "./controller";
@@ -137,10 +138,12 @@ export function createSettingsScreen(controller: DictationController) {
     const [keyState, setKeyState] = useState<"idle" | "saving" | "keyFailed" | KeyResult>("idle");
     const status = useQuery({ queryKey: ["dictation-status"], queryFn: () => getStatus({}), retry: false });
     const queryClient = useQueryClient();
+    const [promptDraft, setPromptDraft] = useState<string | null>(null);
     const getModels = useRpc(correctionModelsRpc);
     const showModels = !mobile && status.data?.gatewayKeyRegistered === true;
     const catalog = useQuery({
       queryKey: correctionModelsKey, queryFn: () => getModels({}), enabled: showModels, retry: false,
+      refetchOnMount: "always",
     });
     const pythonInput = useRef<{ getText(): string } | null>(null);
     const portInput = useRef<{ getText(): string } | null>(null);
@@ -164,7 +167,9 @@ export function createSettingsScreen(controller: DictationController) {
       return <Text style={{ color: theme.colors.foreground }}>{settings.status === "loading" ? t("loading") : "error" in settings ? settings.error : ""}</Text>;
     }
     const values = settings.values;
-    const models = catalog.isError ? [] : catalog.data?.models ?? [];
+    const savedPrompt = values.correctionPrompt ?? defaultCorrectionPrompt;
+    const prompt = promptDraft ?? savedPrompt;
+    const models = catalog.data?.models ?? [];
     const selected = models.find(model => model.id === values.correctionModel);
     const save = (patch: Partial<typeof values>) => settings.save({ ...values, ...patch }, settings.revision);
     const fieldPlugins = values.fieldPlugins ?? [];
@@ -410,7 +415,14 @@ export function createSettingsScreen(controller: DictationController) {
                 }
                 await status.refetch();
               }} />
-            {showModels && (models.length ? (
+            {showModels && (
+              <SettingsAction label={t("modelList")}
+                actionLabel={t(catalog.isFetching ? "loading" : catalog.isError || !models.length ? "retry" : "refresh")}
+                error={!catalog.isFetching && (catalog.isError || !models.length) ? t("modelsFailed") : undefined}
+                disabled={catalog.isFetching || keyState === "saving"}
+                onPress={() => void catalog.refetch()} />
+            )}
+            {showModels && models.length > 0 && (
               <SettingsSelect label={t("correctionModel")} value={values.correctionModel}
                 disabled={settings.saving || keyState === "saving"}
                 error={selected ? undefined : t("unavailable", { value: values.correctionModel })}
@@ -419,25 +431,49 @@ export function createSettingsScreen(controller: DictationController) {
                   const efforts = models.find(model => model.id === correctionModel)?.efforts;
                   if (efforts) void save({
                     correctionModel,
-                    correctionEffort: efforts.includes(values.correctionEffort) ? values.correctionEffort : efforts[0],
+                    correctionEffort: values.correctionEffort && efforts.includes(values.correctionEffort)
+                      ? values.correctionEffort : efforts[0] ?? null,
                   });
                 }} />
-            ) : catalog.isFetching ? (
-              <SettingsRow label={t("correctionModel")} hint={t("loading")} />
-            ) : (
-              <SettingsAction label={t("correctionModel")} error={t("modelsFailed")}
-                actionLabel={t("retry")} onPress={() => void catalog.refetch()} />
-            ))}
-            {showModels && selected && (
-              <SettingsSelect label={t("correctionEffort")} value={values.correctionEffort}
+            )}
+            {showModels && selected && selected.efforts.length > 0 && (
+              <SettingsSelect label={t("correctionEffort")} value={values.correctionEffort ?? ""}
                 disabled={settings.saving || keyState === "saving"}
-                error={selected.efforts.includes(values.correctionEffort) ? undefined : t("unavailable", { value: values.correctionEffort })}
+                error={values.correctionEffort && !selected.efforts.includes(values.correctionEffort)
+                  ? t("unavailable", { value: values.correctionEffort }) : undefined}
                 options={selected.efforts.map(value => ({ value, label: effortLabel(t, value) }))}
                 onValueChange={(correctionEffort) => void save({ correctionEffort })} />
             )}
             <SettingsSwitch label={t("correctOnEnter")} hint={t("correctionPrivacy")}
               disabled={!values.correctOnEnter && !s?.gatewayKeyRegistered}
               value={values.correctOnEnter} onValueChange={(on) => void save({ correctOnEnter: on })} />
+          </SettingsCard>
+        </SettingsSection>}
+        {!mobile && <SettingsSection title={t("correctionPrompt")}>
+          <SettingsCard>
+            <TextInput
+              accessibilityLabel={t("correctionPrompt")}
+              multiline
+              maxLength={maxPromptLength}
+              editable={!settings.saving}
+              value={prompt}
+              onChangeText={setPromptDraft}
+              style={{
+                color: theme.colors.foreground, backgroundColor: theme.colors.surface2,
+                fontSize: (theme as { fontSize?: { base: number } }).fontSize?.base ?? 14,
+                padding: layout.compact ? 10 : 14, height: layout.compact ? 220 : 170, textAlignVertical: "top",
+              }}
+            />
+            <SettingsAction label={t("promptSave")} actionLabel={t("save")}
+              error={promptDraft !== null ? settings.saveError ?? undefined : undefined}
+              disabled={settings.saving || !prompt.trim() || prompt.trim() === savedPrompt}
+              onPress={async () => {
+                const text = prompt.trim();
+                if (await save({ correctionPrompt: text === defaultCorrectionPrompt ? null : text })) setPromptDraft(null);
+              }} />
+            <SettingsAction label={t("promptDefault")} actionLabel={t("loadDefault")}
+              disabled={settings.saving || prompt === defaultCorrectionPrompt}
+              onPress={() => setPromptDraft(defaultCorrectionPrompt)} />
           </SettingsCard>
         </SettingsSection>}
         {!mobile ? <SettingsSection title={t("plugins")}>

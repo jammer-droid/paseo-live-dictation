@@ -73,14 +73,47 @@ test("catalog returns only eligible language models and their advertised efforts
     return Response.json({ data: [
       model, { ...model, type: "image" }, { ...model, model_eligibility: { status: "ineligible" } },
       { ...model, model_eligibility: undefined },
+      { ...model, id: "new/chat", name: "New", reasoning_options: undefined },
       { ...model, id: "zai/glm-5.4", name: "GLM", reasoning_options: [{ type: "effort", values: ["low", "high", "max"] }] },
     ] });
   });
   assert.deepEqual(result.models, [
     { id: model.id, name: model.name, efforts: ["none", "low", "high", "max"] },
+    { id: "new/chat", name: "New", efforts: [] },
     { id: "zai/glm-5.4", name: "GLM", efforts: ["low", "high", "max"] },
   ]);
   await assert.rejects(correctionModels("mock", async () => { throw new Error("private"); }), /^Error: Gateway model list unavailable\.$/);
+});
+
+test("correction uses the saved system prompt and keeps the transcript separate", async () => {
+  const { dictationSettings } = require("../shared/dictation.ts");
+  const { defaultCorrectionPrompt } = require("../shared/correction.ts");
+  const custom = "기술 용어만 고치세요.\n원문에 없는 내용을 추가하지 마세요.";
+  for (const [values, expected] of [
+    [{}, defaultCorrectionPrompt],
+    [{ correctionPrompt: custom }, custom],
+    [{ correctionPrompt: null }, defaultCorrectionPrompt],
+  ]) {
+    const { correctionPrompt } = dictationSettings.schema.parse(values);
+    let messages;
+    await correctDictation(input, empty, { ...env, prompt: correctionPrompt }, async (_, init) => {
+      messages = JSON.parse(init.body).messages;
+      return gateway();
+    });
+    assert.deepEqual(messages[0], { role: "system", content: expected });
+    assert.deepEqual(JSON.parse(messages[1].content), { context: [], text: input.text });
+  }
+  assert.equal(dictationSettings.schema.safeParse({ correctionPrompt: "  " }).success, false);
+});
+
+test("models without effort levels use the provider defaults", async () => {
+  await correctDictation(input, empty, { ...env, model: "new/chat", effort: null }, async (_, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.model, "new/chat");
+    assert.equal(body.reasoning_effort, undefined);
+    assert.equal(body.temperature, undefined);
+    return gateway();
+  });
 });
 
 test("saved model and reasoning level reach the gateway with room for reasoning", async () => {

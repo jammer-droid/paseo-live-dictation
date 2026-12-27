@@ -107,8 +107,14 @@ function settingsScreen(ctx, gatewayKeyRegistered = false) {
     {id:"provider/b",name:"B",efforts:["low","high","max"]},
   ]}, refetch:ctx.mock.fn() };
   const resetQueries = ctx.mock.fn();
+  const state = new Map();
+  let hook;
   const mocks = {
-    react:{useRef:current=>({current}),useState:value=>[value,()=>{}],useSyncExternalStore:()=>({phase:"idle"})},
+    react:{useRef:current=>({current}),useState:value=>{
+      const key = hook++;
+      if (!state.has(key)) state.set(key,value);
+      return [state.get(key),next=>state.set(key,next)];
+    },useSyncExternalStore:()=>({phase:"idle"})},
     "react-native":{Text:"Text"},
     "@getpaseo/plugin/client":{
       useSettings:()=>({status:"ready",values,save:next=>saves.push(next)}),
@@ -117,9 +123,9 @@ function settingsScreen(ctx, gatewayKeyRegistered = false) {
     "@getpaseo/plugin/client/ui":new Proxy({},{get:(_,k)=>k}),
     "@tanstack/react-query":{
       useQueryClient:()=>({resetQueries}),
-      useQuery:({queryKey,enabled})=>{
+      useQuery:({queryKey,enabled,refetchOnMount})=>{
         if(queryKey[0]==="dictation-status")return {data:{ok:true,models:{"2b":true},gatewayKeyRegistered},refetch:()=>{}};
-        return Object.assign(catalog,{enabled,queryKey});
+        return Object.assign(catalog,{enabled,queryKey,refetchOnMount});
       },
     },
     "./live-panel":{}, "./fields":{}, "../shared/plugins":require("../shared/plugins.ts"),
@@ -127,7 +133,8 @@ function settingsScreen(ctx, gatewayKeyRegistered = false) {
   };
   const exports={};
   new Function("require","exports",outputText)(name=>mocks[name]??require(name),exports);
-  const render = exports.createSettingsScreen({});
+  const screen = exports.createSettingsScreen({});
+  const render = props => { hook = 0; return screen(props); };
   return {render,t,values,saves,catalog,resetQueries};
 }
 
@@ -152,6 +159,29 @@ function gatewayRows(render) {
   return section.props.children.props.children.filter(Boolean).map(row => row.props);
 }
 
+test("prompt edits stay local until Save and restoring defaults affects only the prompt", async ctx => {
+  const {defaultCorrectionPrompt} = require("../shared/correction.ts");
+  const {render,t,values,saves} = settingsScreen(ctx,true);
+  const rows = () => {
+    const tree = render({theme:{colors:{}},layout:{platform:"web",compact:true}});
+    const section = tree.props.children.find(child => child?.props?.title === t("correctionPrompt"));
+    return section.props.children.props.children.map(row=>row.props);
+  };
+  assert.equal(rows()[0].value, defaultCorrectionPrompt);
+  rows()[0].onChangeText("   ");
+  assert.ok(rows()[1].disabled);
+  rows()[0].onChangeText("내 지침");
+  assert.equal(saves.length,0);
+  await rows()[1].onPress();
+  assert.deepEqual(saves[0],{...values,correctionPrompt:"내 지침"});
+  Object.assign(values,saves[0]);
+  rows()[2].onPress();
+  assert.equal(rows()[0].value,defaultCorrectionPrompt);
+  assert.equal(saves.length,1);
+  await rows()[1].onPress();
+  assert.deepEqual(saves[1],{...values,correctionPrompt:null});
+});
+
 test("Token Pass selection saves one compatible pair and retains supported effort", async ctx => {
   const {render,t,catalog,values,saves,resetQueries} = settingsScreen(ctx,true);
   const rows = gatewayRows(render);
@@ -170,6 +200,25 @@ test("Token Pass selection saves one compatible pair and retains supported effor
   assert.deepEqual(saves[2],{...values,correctionModel:"provider/b"});
   await rows.find(row => row.label === "Token Pass API Key").onPress();
   assert.deepEqual(resetQueries.mock.calls[0].arguments,[{queryKey:catalog.queryKey}]);
+});
+
+test("opening settings refreshes the catalog; manual refresh exposes new models without changing saved settings", ctx => {
+  const {render,t,catalog,values,saves} = settingsScreen(ctx,true);
+  const refresh = () => gatewayRows(render).find(row => row.label === t("modelList"));
+  refresh().onPress();
+  assert.equal(catalog.refetchOnMount,"always");
+  assert.equal(catalog.refetch.mock.callCount(),1);
+  catalog.isFetching = true;
+  assert.equal(refresh().disabled,true);
+  catalog.isFetching = false;
+  catalog.data.models.push({id:"new/chat",name:"New",efforts:[]});
+  const model = gatewayRows(render).find(row => row.label === t("correctionModel"));
+  assert.deepEqual(model.options.at(-1),{value:"new/chat",label:"New"});
+  assert.equal(saves.length,0);
+  model.onValueChange("new/chat");
+  assert.deepEqual(saves[0],{...values,correctionModel:"new/chat",correctionEffort:null});
+  Object.assign(values,saves[0]);
+  assert.ok(!gatewayRows(render).some(row => row.label === t("correctionEffort")));
 });
 
 test("Token Pass requires a key, allows replacing an unavailable model and retries catalog errors", ctx => {

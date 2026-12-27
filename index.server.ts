@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { correctDictation, correctionModels } from "./server/correction";
 import { configureKeyRpc, correctionModelsRpc, correctionRpc } from "./shared/correction";
+import { tokenPassUsage } from "./server/usage";
 import { configureGatewayKey, gatewayKeyRegistered, readGatewayKey } from "./server/gateway-key";
 import { downloadOnnxModel, onnxEp, onnxModelReady, onnxRuntimeReady, setUpOnnx } from "./server/onnx";
 import { SpeechServer } from "./server/endpoint";
@@ -80,6 +81,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
   server.handle(correctionModelsRpc, async () => correctionModels(await readGatewayKey()));
+  server.registerUsageSource(tokenPassUsage);
   server.handle(correctionRpc, async (input, context) => {
     const state = await settings.read();
     if (state.status !== "ready" || !state.values.correctOnEnter) throw new Error("Correction disabled.");

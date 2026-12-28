@@ -3,14 +3,16 @@ import { unavailable, windowFromUsedPct } from "@getpaseo/plugin/server/usage";
 import { z } from "zod";
 import { gatewayKeyRegistered, readGatewayKey } from "./gateway-key";
 
-const amount = z.union([z.number(), z.string().trim().min(1).transform(Number)]).pipe(z.number().nonnegative());
-const credits = z.object({
-  token_pass: z.object({
-    granted: amount.pipe(z.number().positive()),
-    remaining: amount,
-    resets_at: z.iso.datetime({ offset: true }).nullish(),
-  }),
-});
+const decimal = z.string().trim().regex(/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i).transform(Number);
+const amount = z.union([z.number(), decimal]).pipe(z.number().nonnegative());
+const limit = amount.pipe(z.number().positive());
+const reset = z.iso.datetime({ offset: true }).nullish();
+const monthly = z.object({ granted: limit, remaining: amount, resets_at: reset });
+const fiveHour = z.object({ limit, used: amount, resets_at: reset });
+
+function percentage(ratio: number) {
+  return Math.round(Math.min(1, Math.max(0, ratio)) * 10000) / 100;
+}
 
 export async function fetchTokenPass(key: string, request = fetch): Promise<UsageReport> {
   try {
@@ -23,18 +25,26 @@ export async function fetchTokenPass(key: string, request = fetch): Promise<Usag
       return unavailable({ kind: "rejected", status: response.status });
     }
     if (!response.ok) throw new Error();
-    const parsed = credits.safeParse(await response.json());
-    if (!parsed.success) return unavailable({ kind: "no_quota", detail: "Token Pass 월간 한도를 확인할 수 없습니다." });
-    // Gateway balance and the five-hour window are separate from this monthly grant.
-    const { granted, remaining, resets_at } = parsed.data.token_pass;
-    const used = Math.max(0, (granted - remaining) / granted);
-    return {
-      status: "available",
-      windows: [windowFromUsedPct({
-        id: "monthly", label: "월간", shortLabel: "", summary: true,
-        utilizationPct: Math.round(used * 10000) / 100, resetsAt: resets_at,
-      })],
-    };
+    const pass = (await response.json())?.token_pass;
+    const month = monthly.safeParse(pass);
+    const window = fiveHour.safeParse(pass?.window);
+    const windows = [];
+    if (month.success) {
+      const { granted, remaining, resets_at } = month.data;
+      windows.push(windowFromUsedPct({
+        id: "monthly", label: "월간", shortLabel: "월간", summary: true,
+        utilizationPct: percentage((granted - remaining) / granted), resetsAt: resets_at,
+      }));
+    }
+    if (window.success) {
+      const { used, limit, resets_at } = window.data;
+      windows.push(windowFromUsedPct({
+        id: "five_hour", label: "5시간", shortLabel: "5h", summary: true, durationSeconds: 18000,
+        utilizationPct: percentage(used / limit), resetsAt: resets_at,
+      }));
+    }
+    if (!windows.length) return unavailable({ kind: "no_quota", detail: "Token Pass 한도를 확인할 수 없습니다." });
+    return { status: "available", windows };
   } catch {
     return { status: "error", error: "Vercel Token Pass 사용량을 불러오지 못했습니다." };
   }
